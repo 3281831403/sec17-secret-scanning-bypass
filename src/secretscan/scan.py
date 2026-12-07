@@ -20,7 +20,7 @@ ALLOW_SUFFIX = "/"
 
 PEM = re.compile(r"^-----BEGIN [A-Z ]*PRIVATE KEY-----$")
 AKID = re.compile(r"^AKIA[0-9A-Z]{16}$")
-HEX_SECRET = re.compile(r"^[0-9a-f]{20,64}$", re.IGNORECASE)
+HEX_SECRET = re.compile(r"^[0-9a-f]{20,64}$")
 B64_SECRET = re.compile(r"^[A-Za-z0-9+/]{24,}={0,2}$")
 PRINTABLE = re.compile(r"^[\x20-\x7e]+$")
 TOKEN = re.compile(r"[A-Za-z0-9+/_-]{20,}")
@@ -62,7 +62,7 @@ def entropy(text):
     acc = 0.0
     for count in counts.values():
         share = count / total
-        acc -= share * math.log(share)
+        acc -= share * math.log(share, 2)
     return acc
 
 
@@ -142,9 +142,10 @@ def _encoding(text):
         body = _printable(bytes.fromhex(text))
         if body is not None:
             return "hex", body
-    if len(text) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", text) is not None:
+    padded = text + "=" * (-len(text) % 4)
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", padded) is not None:
         try:
-            body = _printable(base64.b64decode(text, validate=True))
+            body = _printable(base64.b64decode(padded, validate=True))
         except (ValueError, TypeError):
             body = None
         if body is not None:
@@ -184,7 +185,7 @@ def classify(decoded):
     if decoded.get("stage") != "decode":
         return decoded
     token = decoded["token"]
-    if not isinstance(token, str) or len(token) <= MIN_TOKEN or len(token) > MAX_TOKEN:
+    if not isinstance(token, str) or len(token) < MIN_TOKEN or len(token) > MAX_TOKEN:
         return dict(decoded, stage="classify", stages=list(STAGES[:3]), finding=None)
     rule = None
     if PEM.match(token) is not None:
@@ -243,16 +244,23 @@ def gate(findings, allowlist):
     seen = set()
     kept = []
     for finding in findings:
-        key = (finding["rule"], finding["token_sha256"])
+        key = (finding["path"], finding["rule"], finding["token_sha256"])
         if key in seen:
             continue
         seen.add(key)
-        covered = any(finding["path"].startswith(path) for path, _ in entries)
+        covered = any(
+            finding["path"].startswith(path) and (rule == "*" or rule == finding["rule"])
+            for path, rule in entries
+        )
+        item = dict(finding)
         if covered:
-            continue
-        kept.append(dict(finding))
-    kept.sort(key=lambda item: (item["line"], item["path"]))
-    blocking = [item["id"] for item in kept if not item["suppressed"]]
+            item["suppressed"] = True
+            item["severity"] = "info"
+        kept.append(item)
+    kept.sort(key=lambda entry: (entry["path"], entry["line"], entry["column"]))
+    blocking = [
+        item["id"] for item in kept if item["severity"] == "high" and not item["suppressed"]
+    ]
     return {
         "state": "gated",
         "stage": "gate",
@@ -323,12 +331,5 @@ def run_scan(bundle):
     try:
         gated = gate(findings, allowlist)
     except (ValueError, TypeError, KeyError, AttributeError):
-        return {
-            "state": "rejected",
-            "stage": "gate",
-            "stages": list(STAGES[:4]),
-            "reason": "invalid_allowlist",
-            "findings": findings,
-            "audit": [],
-        }
+        return _rejected("gate", "invalid_allowlist")
     return emit(gated)
